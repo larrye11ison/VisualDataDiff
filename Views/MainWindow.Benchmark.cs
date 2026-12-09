@@ -58,7 +58,9 @@ public partial class MainWindow
 			GC.Collect();
 			report.Add($"load+compare until grid populated: {loadClock.ElapsedMilliseconds} ms");
 			report.Add($"status: {_viewModel.StatusText}");
-			report.Add($"working set after load: {Process.GetCurrentProcess().WorkingSet64 / 1_000_000} MB, managed heap: {GC.GetTotalMemory(false) / 1_000_000} MB");
+			report.Add("column widths: " + string.Join(", ", Enumerable.Range(0, _viewModel.DisplayColumns.Count)
+				.Select(c => $"{_viewModel.DisplayColumns[c].Name}={GetBenchColumnWidth(c):F0}")));
+			report.Add($"working set after load:{Process.GetCurrentProcess().WorkingSet64 / 1_000_000} MB, managed heap: {GC.GetTotalMemory(false) / 1_000_000} MB");
 
 			// Give the grid a moment to realize its first screen before timing scrolls.
 			DispatcherTimer.RunOnce(() => RunScrollBenchmark(seconds, report, outPath), TimeSpan.FromSeconds(1.5));

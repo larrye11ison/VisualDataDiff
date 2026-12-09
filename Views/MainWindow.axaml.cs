@@ -2,9 +2,6 @@ using System.Collections.Specialized;
 using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Controls.Models.TreeDataGrid;
-using Avalonia.Controls.Primitives;
-using Avalonia.Controls.Selection;
 using Avalonia.Controls.Templates;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -12,10 +9,10 @@ using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
-using Avalonia.Visuals;
 using VisualDataDiff.Models;
 using VisualDataDiff.Utilities;
 using VisualDataDiff.ViewModels;
+using VisualDataDiff.Views.Controls;
 
 namespace VisualDataDiff.Views;
 
@@ -23,11 +20,6 @@ public partial class MainWindow : Window
 {
 	private const string DiffCellTemplateKey = "DiffCellTemplate";
 
-	private static readonly IBrush ActualDifferenceBrush = new SolidColorBrush(Color.Parse("#2B7F3F00"));
-	private static readonly IBrush OrphanRowBrush = new SolidColorBrush(Color.Parse("#404682B4"));
-	private static readonly IBrush OrphanHatchBrush = CreateOrphanHatchBrush();
-	private static readonly IBrush GridLineBrush = new SolidColorBrush(Color.Parse("#33FFFFFF"));
-	private static readonly IBrush SearchMatchBorderBrush = new SolidColorBrush(Color.Parse("#FF2ECC71"));
 	private static readonly DiffGridCellViewModel EmptyCell = new()
 	{
 		Value = string.Empty,
@@ -37,45 +29,36 @@ public partial class MainWindow : Window
 		IsActualDifference = false
 	};
 
+	/// <summary>Rows, columns, widths, scroll offset and active cell shared by both grid panes.</summary>
+	private readonly DiffGridState _gridState = new();
 	private MainWindowViewModel? _viewModel;
-	private ScrollViewer? _leftScrollViewer;
-	private ScrollViewer? _rightScrollViewer;
-	private bool _isSynchronizingScroll;
 	private bool _rebuildScheduled;
-	private TreeDataGrid? _pivotReturnGrid;
-	private int? _pivotReturnRowIndex;
-	private int? _pivotReturnColumnIndex;
-	private TreeDataGridCellSelectionModel<DiffGridRowViewModel>? _leftCellSelection;
-	private TreeDataGridCellSelectionModel<DiffGridRowViewModel>? _rightCellSelection;
-	private bool _isSynchronizingCellSelection;
-	private int? _activeRowIndex;
-	private int? _activeColumnIndex;
+	private int _lastComparisonVersion = -1;
+	private DiffGridPane? _pivotReturnPane;
 
 	public MainWindow()
 	{
 		InitializeComponent();
 
+		// Used by the pivot view's per-column cells (the main grid paints its cells directly).
 		Resources[DiffCellTemplateKey] = new FuncDataTemplate<DiffGridCellViewModel>((cell, _) =>
 		{
 			var effective = cell ?? EmptyCell;
 			return CreateCellElement(effective);
 		});
 
+		LeftDiffGrid.State = _gridState;
+		RightDiffGrid.State = _gridState;
+		_gridState.CellActivated += (_, e) => OpenPivotForRow(e.RowIndex, e.Pane);
+
 		DataContextChanged += OnDataContextChanged;
 		Opened += (_, _) =>
 		{
-			ApplyMeasuredRowHeight();
-			ScheduleRebuildTreeGridSources();
+			ScheduleRebuildGrid();
 			LoadStartupFiles();
 			StartBenchmarkIfRequested();
 		};
 
-		LeftTreeDataGrid.AddHandler(PointerPressedEvent, OnTreeGridPointerPressed, handledEventsToo: true);
-		RightTreeDataGrid.AddHandler(PointerPressedEvent, OnTreeGridPointerPressed, handledEventsToo: true);
-		LeftTreeDataGrid.AddHandler(KeyDownEvent, OnTreeGridKeyDown, handledEventsToo: true);
-		RightTreeDataGrid.AddHandler(KeyDownEvent, OnTreeGridKeyDown, handledEventsToo: true);
-		LeftTreeDataGrid.AddHandler(KeyDownEvent, OnTreeGridNavigationKeyDown, RoutingStrategies.Tunnel);
-		RightTreeDataGrid.AddHandler(KeyDownEvent, OnTreeGridNavigationKeyDown, RoutingStrategies.Tunnel);
 		AddHandler(KeyDownEvent, OnWindowKeyDown, handledEventsToo: true);
 		AddHandler(DragDrop.DragOverEvent, OnWindowDragOver);
 		AddHandler(DragDrop.DropEvent, OnWindowDrop);
@@ -85,7 +68,8 @@ public partial class MainWindow : Window
 	{
 		if (_viewModel is not null)
 		{
-			_viewModel.DisplayColumns.CollectionChanged -= OnDisplayColumnsChanged;
+			_viewModel.DisplayColumns.CollectionChanged -= OnDisplayCollectionChanged;
+			_viewModel.DisplayRows.CollectionChanged -= OnDisplayCollectionChanged;
 			_viewModel.PropertyChanged -= OnViewModelPropertyChanged;
 			_viewModel.SearchFocusRequested -= OnSearchFocusRequested;
 		}
@@ -94,12 +78,13 @@ public partial class MainWindow : Window
 
 		if (_viewModel is not null)
 		{
-			_viewModel.DisplayColumns.CollectionChanged += OnDisplayColumnsChanged;
+			_viewModel.DisplayColumns.CollectionChanged += OnDisplayCollectionChanged;
+			_viewModel.DisplayRows.CollectionChanged += OnDisplayCollectionChanged;
 			_viewModel.PropertyChanged += OnViewModelPropertyChanged;
 			_viewModel.SearchFocusRequested += OnSearchFocusRequested;
 		}
 
-		ScheduleRebuildTreeGridSources();
+		ScheduleRebuildGrid();
 	}
 
 	private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -122,12 +107,16 @@ public partial class MainWindow : Window
 		}, DispatcherPriority.Background);
 	}
 
-	private void OnDisplayColumnsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+	private void OnDisplayCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
 	{
-		ScheduleRebuildTreeGridSources();
+		ScheduleRebuildGrid();
 	}
 
-	private void ScheduleRebuildTreeGridSources()
+	/// <summary>
+	/// DisplayColumns and DisplayRows are replaced back to back; coalesce both notifications
+	/// into one grid update once they're both done.
+	/// </summary>
+	private void ScheduleRebuildGrid()
 	{
 		if (_rebuildScheduled)
 		{
@@ -138,160 +127,30 @@ public partial class MainWindow : Window
 		Dispatcher.UIThread.Post(() =>
 		{
 			_rebuildScheduled = false;
-
 			if (_viewModel is null)
 			{
 				return;
 			}
 
-			var (leftSource, rightSource) = BuildTreeGridSources();
-			LeftTreeDataGrid.Source = leftSource;
-			RightTreeDataGrid.Source = rightSource;
-			AttachScrollSynchronization();
+			var newComparison = _viewModel.ComparisonVersion != _lastComparisonVersion;
+			_lastComparisonVersion = _viewModel.ComparisonVersion;
+			_gridState.SetData([.. _viewModel.DisplayRows], [.. _viewModel.DisplayColumns], newComparison);
 		}, DispatcherPriority.Background);
-	}
-
-	private void ApplyMeasuredRowHeight()
-	{
-		// TreeDataGridRow needs a fixed, known Height for the virtualizing panel to do
-		// windowed scroll-position math instead of realizing/measuring huge row batches
-		// to estimate scrollable extent. Derive it from the actual cell template (rather
-		// than a guessed constant) so it stays correct if font size/padding ever changes,
-		// and pad generously since a cell rendered standalone here may not pick up every
-		// ambient style (e.g. inherited FontSize) that the real TreeDataGridCell applies.
-		var sample = CreateCellElement(new DiffGridCellViewModel
-		{
-			Value = "Sample Ag",
-			IsDifferent = false,
-			IsOrphanPlaceholder = false,
-			IsOrphanRowData = false,
-			IsActualDifference = false
-		});
-
-		sample.Measure(Size.Infinity);
-
-		Resources["DataRowHeight"] = Math.Ceiling(sample.DesiredSize.Height * 1.3) + 4;
-	}
-
-	private (FlatTreeDataGridSource<DiffGridRowViewModel> Left, FlatTreeDataGridSource<DiffGridRowViewModel> Right) BuildTreeGridSources()
-	{
-		var leftSource = new FlatTreeDataGridSource<DiffGridRowViewModel>(_viewModel!.DisplayRows);
-		var rightSource = new FlatTreeDataGridSource<DiffGridRowViewModel>(_viewModel.DisplayRows);
-
-		for (var i = 0; i < _viewModel.DisplayColumns.Count; i++)
-		{
-			var index = i;
-			var header = _viewModel.DisplayColumns[index].Name;
-			var width = _viewModel.DisplayColumns[index].Width;
-
-			leftSource.Columns.Add(CreateStyledTemplateColumn(
-				header,
-				row => GetCell(row.LeftCells, index),
-				width));
-
-			rightSource.Columns.Add(CreateStyledTemplateColumn(
-				header,
-				row => GetCell(row.RightCells, index),
-				width));
-		}
-
-		_leftCellSelection = new TreeDataGridCellSelectionModel<DiffGridRowViewModel>(leftSource) { SingleSelect = true };
-		_rightCellSelection = new TreeDataGridCellSelectionModel<DiffGridRowViewModel>(rightSource) { SingleSelect = true };
-		leftSource.Selection = _leftCellSelection;
-		rightSource.Selection = _rightCellSelection;
-
-		_leftCellSelection.SelectionChanged += (_, _) => OnCellSelectionChanged(_leftCellSelection!, _rightCellSelection!);
-		_rightCellSelection.SelectionChanged += (_, _) => OnCellSelectionChanged(_rightCellSelection!, _leftCellSelection!);
-
-		return (leftSource, rightSource);
-	}
-
-	private void OnCellSelectionChanged(
-		TreeDataGridCellSelectionModel<DiffGridRowViewModel> source,
-		TreeDataGridCellSelectionModel<DiffGridRowViewModel> target)
-	{
-		if (_isSynchronizingCellSelection)
-		{
-			return;
-		}
-
-		var index = source.SelectedIndex;
-		var rowIndex = index.RowIndex.Count > 0 ? index.RowIndex[0] : -1;
-		var columnIndex = index.ColumnIndex;
-
-		if (rowIndex < 0 || columnIndex < 0)
-		{
-			return;
-		}
-
-		_isSynchronizingCellSelection = true;
-		try
-		{
-			target.SelectedIndex = index;
-		}
-		finally
-		{
-			_isSynchronizingCellSelection = false;
-		}
-
-		_activeRowIndex = rowIndex;
-		_activeColumnIndex = columnIndex;
-		// Disabled along with the main-screen "Column Options" editor. Kept for potential reuse later.
-		// _viewModel?.SelectVisibleColumn(columnIndex);
-	}
-
-	private void SetActiveCell(int rowIndex, int columnIndex)
-	{
-		if (_leftCellSelection is null)
-		{
-			return;
-		}
-
-		_leftCellSelection.SelectedIndex = new CellIndex(columnIndex, new IndexPath(rowIndex));
-
-		BringCellIntoView(LeftTreeDataGrid, rowIndex, columnIndex);
-		BringCellIntoView(RightTreeDataGrid, rowIndex, columnIndex);
-	}
-
-	private static void BringCellIntoView(TreeDataGrid grid, int rowIndex, int columnIndex)
-	{
-		grid.RowsPresenter?.BringIntoView(rowIndex);
-		grid.ColumnHeadersPresenter?.BringIntoView(columnIndex);
-	}
-
-	private static TemplateColumn<DiffGridRowViewModel, DiffGridCellViewModel> CreateStyledTemplateColumn(
-		object header,
-		Func<DiffGridRowViewModel, DiffGridCellViewModel> valueSelector,
-		double width)
-	{
-		return new TemplateColumn<DiffGridRowViewModel, DiffGridCellViewModel>(
-			header,
-			valueSelector,
-			DiffCellTemplateKey,
-			null,
-			new GridLength(width),
-			null);
-	}
-
-	private static DiffGridCellViewModel GetCell(IReadOnlyList<DiffGridCellViewModel> cells, int index)
-	{
-		return index >= 0 && index < cells.Count ? cells[index] : EmptyCell;
 	}
 
 	private static Control CreateCellElement(DiffGridCellViewModel cell)
 	{
+		var visual = new DiffCellVisual(cell.DisplayValue, cell.IsOrphanPlaceholder, cell.IsOrphanRowData, cell.IsActualDifference);
 		var textBlock = new TextBlock
 		{
 			Text = cell.DisplayValue,
-			Foreground = cell.IsActualDifference ? Brushes.Goldenrod
-				: cell.IsOrphanRowData ? Brushes.DodgerBlue
-				: Brushes.White
+			Foreground = DiffPalette.TextFor(visual)
 		};
 
 		Control content = cell.IsSearchMatch
 			? new Border
 			{
-				BorderBrush = SearchMatchBorderBrush,
+				BorderBrush = DiffPalette.SearchMatchBorder,
 				BorderThickness = new Thickness(2),
 				Padding = new Thickness(2),
 				Child = textBlock
@@ -301,281 +160,23 @@ public partial class MainWindow : Window
 		return new Border
 		{
 			Padding = new Thickness(4, 2),
-			BorderBrush = GridLineBrush,
+			BorderBrush = DiffPalette.GridLine,
 			BorderThickness = new Thickness(0, 0, 1, 1),
-			Background = GetCellBackground(cell),
+			Background = DiffPalette.BackgroundFor(visual) ?? Brushes.Transparent,
 			Child = content
 		};
 	}
 
-	private static IBrush GetCellBackground(DiffGridCellViewModel cell)
-	{
-		if (cell.IsOrphanPlaceholder)
-		{
-			return OrphanHatchBrush;
-		}
+	private double GetBenchRowHeight() => _gridState.RowHeight;
 
-		if (cell.IsOrphanRowData)
-		{
-			return OrphanRowBrush;
-		}
-
-		if (cell.IsActualDifference)
-		{
-			return ActualDifferenceBrush;
-		}
-
-		return Brushes.Transparent;
-	}
-
-	private static IBrush CreateOrphanHatchBrush()
-	{
-		return new LinearGradientBrush
-		{
-			StartPoint = new RelativePoint(0, 0, RelativeUnit.Absolute),
-			EndPoint = new RelativePoint(10, 10, RelativeUnit.Absolute),
-			SpreadMethod = GradientSpreadMethod.Repeat,
-			GradientStops =
-			[
-				new GradientStop(Colors.Transparent, 0.00),
-				new GradientStop(Colors.Transparent, 0.34),
-				new GradientStop(Color.Parse("#606060"), 0.34),
-				new GradientStop(Color.Parse("#606060"), 0.40),
-				new GradientStop(Colors.Transparent, 0.40),
-				new GradientStop(Colors.Transparent, 1.00)
-			]
-		};
-	}
-
-	private void AttachScrollSynchronization()
-	{
-		if (_leftScrollViewer is not null)
-		{
-			_leftScrollViewer.ScrollChanged -= OnLeftScrollChanged;
-		}
-
-		if (_rightScrollViewer is not null)
-		{
-			_rightScrollViewer.ScrollChanged -= OnRightScrollChanged;
-		}
-
-		_leftScrollViewer = FindPrimaryScrollViewer(LeftTreeDataGrid);
-		_rightScrollViewer = FindPrimaryScrollViewer(RightTreeDataGrid);
-
-		if (_leftScrollViewer is null || _rightScrollViewer is null)
-		{
-			return;
-		}
-
-		_leftScrollViewer.ScrollChanged += OnLeftScrollChanged;
-		_rightScrollViewer.ScrollChanged += OnRightScrollChanged;
-	}
-
-	private static ScrollViewer? FindPrimaryScrollViewer(Control control)
-	{
-		return control.GetVisualDescendants()
-			.OfType<ScrollViewer>()
-			.OrderByDescending(x => x.Bounds.Width * x.Bounds.Height)
-			.FirstOrDefault();
-	}
-
-	private void OnLeftScrollChanged(object? sender, ScrollChangedEventArgs e)
-	{
-		if (_leftScrollViewer is null || _rightScrollViewer is null)
-		{
-			return;
-		}
-
-		SyncOffsets(_leftScrollViewer, _rightScrollViewer);
-	}
-
-	private void OnRightScrollChanged(object? sender, ScrollChangedEventArgs e)
-	{
-		if (_leftScrollViewer is null || _rightScrollViewer is null)
-		{
-			return;
-		}
-
-		SyncOffsets(_rightScrollViewer, _leftScrollViewer);
-	}
-
-	private void SyncOffsets(ScrollViewer source, ScrollViewer destination)
-	{
-		if (_isSynchronizingScroll)
-		{
-			return;
-		}
-
-		var sourceOffset = source.Offset;
-		var destinationOffset = destination.Offset;
-		if (Math.Abs(sourceOffset.X - destinationOffset.X) < 0.1 && Math.Abs(sourceOffset.Y - destinationOffset.Y) < 0.1)
-		{
-			return;
-		}
-
-		_isSynchronizingScroll = true;
-
-		try
-		{
-			destination.Offset = sourceOffset;
-		}
-		finally
-		{
-			_isSynchronizingScroll = false;
-		}
-	}
-
-	private double GetBenchRowHeight() => 24;
+	private double GetBenchColumnWidth(int column) => column < _gridState.Columns.Count ? _gridState.ColumnWidth(column) : double.NaN;
 
 	private void BenchScrollBy(double dx, double dy)
 	{
-		if (_leftScrollViewer is null)
-		{
-			return;
-		}
-
-		var extent = _leftScrollViewer.Extent;
-		var viewport = _leftScrollViewer.Viewport;
-		var x = _leftScrollViewer.Offset.X + dx;
-		var y = _leftScrollViewer.Offset.Y + dy;
-		if (x > extent.Width - viewport.Width) x = 0;
-		if (y > extent.Height - viewport.Height) y = 0;
-		_leftScrollViewer.Offset = new Vector(x, y);
-	}
-
-	private void OnTreeGridPointerPressed(object? sender, PointerPressedEventArgs e)
-	{
-		if (_viewModel is null || sender is not TreeDataGrid grid)
-		{
-			return;
-		}
-
-		// Hit-test the exact pointer position ourselves instead of trusting e.Source:
-		// TreeDataGridColumnHeader marks its own click handled (for its built-in sort
-		// gesture), which would stop a plain bubble handler from ever seeing header
-		// clicks. Doing our own hit-test also sidesteps any other control along the
-		// way marking the event handled before it reaches us.
-		var visual = grid.InputHitTest(e.GetPosition(grid)) as Visual;
-		if (visual is null)
-		{
-			return;
-		}
-
-		var cell = visual.GetSelfAndVisualAncestors().OfType<TreeDataGridCell>().FirstOrDefault();
-		if (cell is not null)
-		{
-			SetActiveCell(cell.RowIndex, cell.ColumnIndex);
-
-			if (e.ClickCount == 2)
-			{
-				TryOpenPivotForRow(grid, cell);
-			}
-
-			return;
-		}
-
-		// Disabled along with the main-screen "Column Options" editor. Kept for potential reuse later.
-		// var header = visual.GetSelfAndVisualAncestors().OfType<TreeDataGridColumnHeader>().FirstOrDefault();
-		// if (header is not null)
-		// {
-		// 	_viewModel.SelectVisibleColumn(header.ColumnIndex);
-		// }
-	}
-
-	private void OnTreeGridKeyDown(object? sender, KeyEventArgs e)
-	{
-		if (_viewModel is null || e.Key != Key.Enter || sender is not TreeDataGrid grid)
-		{
-			return;
-		}
-
-		var visual = e.Source as Visual;
-		var cell = visual?.GetSelfAndVisualAncestors().OfType<TreeDataGridCell>().FirstOrDefault();
-		if (cell is null)
-		{
-			return;
-		}
-
-		TryOpenPivotForRow(grid, cell);
-		e.Handled = true;
-	}
-
-	private void OnTreeGridNavigationKeyDown(object? sender, KeyEventArgs e)
-	{
-		if (_viewModel is null || _viewModel.IsAnyOverlayOpen)
-		{
-			return;
-		}
-
-		if (_viewModel.DisplayRows.Count == 0 || _viewModel.DisplayColumns.Count == 0)
-		{
-			return;
-		}
-
-		var maxRow = _viewModel.DisplayRows.Count - 1;
-		var maxColumn = _viewModel.DisplayColumns.Count - 1;
-		var currentRow = _activeRowIndex ?? 0;
-		var currentColumn = _activeColumnIndex ?? 0;
-
-		int targetRow;
-		int targetColumn;
-
-		switch (e.Key)
-		{
-			case Key.Up:
-				targetRow = Math.Clamp(currentRow - 1, 0, maxRow);
-				targetColumn = currentColumn;
-				break;
-
-			case Key.Down:
-				targetRow = Math.Clamp(currentRow + 1, 0, maxRow);
-				targetColumn = currentColumn;
-				break;
-
-			case Key.Left:
-				targetRow = currentRow;
-				targetColumn = Math.Clamp(currentColumn - 1, 0, maxColumn);
-				break;
-
-			case Key.Right:
-				targetRow = currentRow;
-				targetColumn = Math.Clamp(currentColumn + 1, 0, maxColumn);
-				break;
-
-			case Key.Home:
-				targetRow = currentRow;
-				targetColumn = 0;
-				break;
-
-			case Key.End:
-				targetRow = currentRow;
-				targetColumn = maxColumn;
-				break;
-
-			case Key.PageUp:
-				targetRow = Math.Clamp(currentRow - GetPageRowCount(), 0, maxRow);
-				targetColumn = currentColumn;
-				break;
-
-			case Key.PageDown:
-				targetRow = Math.Clamp(currentRow + GetPageRowCount(), 0, maxRow);
-				targetColumn = currentColumn;
-				break;
-
-			default:
-				return;
-		}
-
-		SetActiveCell(targetRow, targetColumn);
-		e.Handled = true;
-	}
-
-	private int GetPageRowCount()
-	{
-		var rowHeight = Resources.TryGetValue("DataRowHeight", out var value) && value is double height ? height : 24;
-		var viewportHeight = _leftScrollViewer?.Viewport.Height ?? _rightScrollViewer?.Viewport.Height ?? 0;
-
-		return Math.Max((int)Math.Floor(viewportHeight / rowHeight), 1);
+		var max = _gridState.MaxOffset;
+		var x = _gridState.Offset.X + dx;
+		var y = _gridState.Offset.Y + dy;
+		_gridState.ScrollTo(new Vector(x > max.X ? 0 : x, y > max.Y ? 0 : y));
 	}
 
 	private void OnWindowKeyDown(object? sender, KeyEventArgs e)
@@ -850,46 +451,27 @@ public partial class MainWindow : Window
 		Right
 	}
 
-	private void TryOpenPivotForRow(TreeDataGrid grid, TreeDataGridCell cell)
+	private void OpenPivotForRow(int rowIndex, DiffGridPane pane)
 	{
-		if (_viewModel is null || cell.RowIndex < 0 || cell.RowIndex >= _viewModel.DisplayRows.Count)
+		if (_viewModel is null || rowIndex < 0 || rowIndex >= _viewModel.DisplayRows.Count)
 		{
 			return;
 		}
 
-		_pivotReturnGrid = grid;
-		_pivotReturnRowIndex = cell.RowIndex;
-		_pivotReturnColumnIndex = cell.ColumnIndex;
-
-		_viewModel.OpenPivotView(_viewModel.DisplayRows[cell.RowIndex]);
+		_pivotReturnPane = pane;
+		_viewModel.OpenPivotView(_viewModel.DisplayRows[rowIndex]);
 	}
 
 	private void RestorePivotReturnFocus()
 	{
-		var grid = _pivotReturnGrid;
-		var rowIndex = _pivotReturnRowIndex;
-		var columnIndex = _pivotReturnColumnIndex;
-
-		_pivotReturnGrid = null;
-		_pivotReturnRowIndex = null;
-		_pivotReturnColumnIndex = null;
-
-		if (grid is null || rowIndex is null || columnIndex is null)
+		var pane = _pivotReturnPane;
+		_pivotReturnPane = null;
+		if (pane is null)
 		{
 			return;
 		}
 
-		Dispatcher.UIThread.Post(() =>
-		{
-			var cell = grid.TryGetCell(columnIndex.Value, rowIndex.Value);
-			if (cell is not null)
-			{
-				cell.Focus();
-			}
-			else
-			{
-				grid.Focus();
-			}
-		}, DispatcherPriority.Background);
+		// The active cell lives in the shared grid state, so it is still where the user left it.
+		Dispatcher.UIThread.Post(() => pane.Focus(), DispatcherPriority.Background);
 	}
 }

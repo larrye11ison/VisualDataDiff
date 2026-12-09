@@ -1,28 +1,20 @@
 using VisualDataDiff.Models;
-using VisualDataDiff.Utilities;
 
 namespace VisualDataDiff.ViewModels;
 
+/// <summary>
+/// One row of the side-by-side grid. Deliberately holds no per-cell objects: the grid
+/// reads cell values and states straight from <see cref="Row"/> while painting, so a
+/// 200k x 40 comparison doesn't allocate millions of cell view models up front.
+/// </summary>
 public sealed class DiffGridRowViewModel
 {
-	public DiffGridRowViewModel(DiffRow row, IReadOnlyList<int> visibleOrdinals)
+	public DiffGridRowViewModel(DiffRow row)
 	{
 		Row = row;
-
-		LeftCells = visibleOrdinals
-			.Select(x => DiffGridCellFactory.CreateLeft(row, row.Cells[x]))
-			.ToArray();
-
-		RightCells = visibleOrdinals
-			.Select(x => DiffGridCellFactory.CreateRight(row, row.Cells[x]))
-			.ToArray();
 	}
 
 	public DiffRow Row { get; }
-
-	public IReadOnlyList<DiffGridCellViewModel> LeftCells { get; }
-
-	public IReadOnlyList<DiffGridCellViewModel> RightCells { get; }
 
 	public bool HasDifferences => Row.HasDifferences;
 
