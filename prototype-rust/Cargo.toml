@@ -1,0 +1,13 @@
+[package]
+name = "vdd-proto"
+version = "0.1.0"
+edition = "2024"
+default-run = "vdd-proto"
+
+[dependencies]
+eframe = "0.38"
+csv = "1"
+rayon = "1"
+
+[profile.release]
+debug = 1
