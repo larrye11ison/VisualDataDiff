@@ -29,7 +29,8 @@ public partial class App : Application
             var viewModel = new MainWindowViewModel(sourceFactory, diffEngine, filePickerService, searchEngine, columnMatcher);
             mainWindow = new MainWindow
             {
-                DataContext = viewModel
+                DataContext = viewModel,
+                StartupFiles = desktop.Args ?? []
             };
 
             desktop.MainWindow = mainWindow;

@@ -66,6 +66,8 @@ public partial class MainWindow : Window
 		{
 			ApplyMeasuredRowHeight();
 			ScheduleRebuildTreeGridSources();
+			LoadStartupFiles();
+			StartBenchmarkIfRequested();
 		};
 
 		LeftTreeDataGrid.AddHandler(PointerPressedEvent, OnTreeGridPointerPressed, handledEventsToo: true);
@@ -423,6 +425,24 @@ public partial class MainWindow : Window
 		}
 	}
 
+	private double GetBenchRowHeight() => 24;
+
+	private void BenchScrollBy(double dx, double dy)
+	{
+		if (_leftScrollViewer is null)
+		{
+			return;
+		}
+
+		var extent = _leftScrollViewer.Extent;
+		var viewport = _leftScrollViewer.Viewport;
+		var x = _leftScrollViewer.Offset.X + dx;
+		var y = _leftScrollViewer.Offset.Y + dy;
+		if (x > extent.Width - viewport.Width) x = 0;
+		if (y > extent.Height - viewport.Height) y = 0;
+		_leftScrollViewer.Offset = new Vector(x, y);
+	}
+
 	private void OnTreeGridPointerPressed(object? sender, PointerPressedEventArgs e)
 	{
 		if (_viewModel is null || sender is not TreeDataGrid grid)
@@ -650,27 +670,7 @@ public partial class MainWindow : Window
 
 		if (classifications.Length == 2)
 		{
-			AssignSource(_viewModel.LeftSource, classifications[0]);
-			AssignSource(_viewModel.RightSource, classifications[1]);
-
-			var panes = new[] { _viewModel.LeftSource, _viewModel.RightSource };
-			var wizardTargets = classifications
-				.Zip(panes, (c, pane) => (c, pane))
-				.Where(x => x.c.NeedsWizard)
-				.Select(x => x.pane)
-				.ToArray();
-
-			if (wizardTargets.Length > 0)
-			{
-				_viewModel.StatusText = wizardTargets.Length == 2
-					? "Two files dropped — assigned to Left and Right. Delimiter could not be detected for either; configure Left, then configure Right."
-					: $"Two files dropped — assigned to Left and Right. Delimiter could not be detected for {wizardTargets[0].Title}; configure it before comparing.";
-				_viewModel.ConfigureSource(wizardTargets[0]);
-				return;
-			}
-
-			_viewModel.StatusText = "Two files dropped — assigned to Left and Right sources.";
-			TryTriggerLoad();
+			LoadBothSides(classifications, "Two files dropped");
 			return;
 		}
 
@@ -697,6 +697,59 @@ public partial class MainWindow : Window
 			return;
 		}
 
+		TryTriggerLoad();
+	}
+
+	/// <summary>
+	/// Files passed on the command line (<c>VisualDataDiff left.csv right.csv</c>) load exactly
+	/// like two files dropped onto the window.
+	/// </summary>
+	public string[] StartupFiles { get; init; } = [];
+
+	private void LoadStartupFiles()
+	{
+		if (_viewModel is null || StartupFiles.Length != 2)
+		{
+			return;
+		}
+
+		var paths = StartupFiles.Select(Path.GetFullPath).ToArray();
+		if (!paths.All(File.Exists))
+		{
+			_viewModel.StatusText = "Command-line files not found: " + string.Join(", ", paths.Where(p => !File.Exists(p)));
+			return;
+		}
+
+		LoadBothSides(paths.Select(ClassifyDroppedFile).ToArray(), "Two files given on the command line");
+	}
+
+	private void LoadBothSides(DroppedFileClassification[] classifications, string origin)
+	{
+		if (_viewModel is null)
+		{
+			return;
+		}
+
+		AssignSource(_viewModel.LeftSource, classifications[0]);
+		AssignSource(_viewModel.RightSource, classifications[1]);
+
+		var panes = new[] { _viewModel.LeftSource, _viewModel.RightSource };
+		var wizardTargets = classifications
+			.Zip(panes, (c, pane) => (c, pane))
+			.Where(x => x.c.NeedsWizard)
+			.Select(x => x.pane)
+			.ToArray();
+
+		if (wizardTargets.Length > 0)
+		{
+			_viewModel.StatusText = wizardTargets.Length == 2
+				? $"{origin} — assigned to Left and Right. Delimiter could not be detected for either; configure Left, then configure Right."
+				: $"{origin} — assigned to Left and Right. Delimiter could not be detected for {wizardTargets[0].Title}; configure it before comparing.";
+			_viewModel.ConfigureSource(wizardTargets[0]);
+			return;
+		}
+
+		_viewModel.StatusText = $"{origin} — assigned to Left and Right sources.";
 		TryTriggerLoad();
 	}
 
