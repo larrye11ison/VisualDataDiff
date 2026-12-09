@@ -1,8 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="using:VisualDataDiff.ViewModels"
-        xmlns:tg="clr-namespace:Avalonia.Controls;assembly=Avalonia.Controls.TreeDataGrid"
-        xmlns:tgp="clr-namespace:Avalonia.Controls.Primitives;assembly=Avalonia.Controls.TreeDataGrid"
+        xmlns:controls="using:VisualDataDiff.Views.Controls"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         mc:Ignorable="d"
@@ -15,13 +14,6 @@
         DragDrop.AllowDrop="True">
 
     <Window.Styles>
-        <Style Selector="tgp|TreeDataGridRow">
-            <Setter Property="Height" Value="24"/>
-        </Style>
-        <Style Selector="tgp|TreeDataGridCell[IsSelected=True]">
-            <Setter Property="BorderBrush" Value="#FF3E9BFF"/>
-            <Setter Property="BorderThickness" Value="2"/>
-        </Style>
         <Style Selector="Border.nameMismatch">
             <Setter Property="Background" Value="#4DB33A2E"/>
             <Setter Property="BorderBrush" Value="#FFD9603C"/>
@@ -147,16 +139,14 @@
         <Grid Grid.Row="2" ColumnDefinitions="*,*" ColumnSpacing="8" IsVisible="{Binding !IsAnyOverlayOpen}">
             <GroupBox x:Name="LeftSourceGroupBox" Grid.Column="0" Header="{Binding LeftSource.DataGroupHeader}">
                 <Grid Margin="4" RowDefinitions="*,Auto" RowSpacing="6">
-                    <tg:TreeDataGrid Grid.Row="0"
-                                     x:Name="LeftTreeDataGrid"/>
+                    <controls:DiffGridPane Grid.Row="0" x:Name="LeftDiffGrid"/>
                     <TextBlock Grid.Row="1" Margin="4,0,4,2" Text="{Binding LeftGridSummary}"/>
                 </Grid>
             </GroupBox>
 
             <GroupBox x:Name="RightSourceGroupBox" Grid.Column="1" Header="{Binding RightSource.DataGroupHeader}">
                 <Grid Margin="4" RowDefinitions="*,Auto" RowSpacing="6">
-                    <tg:TreeDataGrid Grid.Row="0"
-                                     x:Name="RightTreeDataGrid"/>
+                    <controls:DiffGridPane Grid.Row="0" x:Name="RightDiffGrid" IsRightSide="True"/>
                     <TextBlock Grid.Row="1" Margin="4,0,4,2" Text="{Binding RightGridSummary}"/>
                 </Grid>
             </GroupBox>

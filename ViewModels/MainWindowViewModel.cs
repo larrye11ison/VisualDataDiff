@@ -119,6 +119,12 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public BulkObservableCollection<DiffGridRowViewModel> DisplayRows { get; }
 
+    /// <summary>
+    /// Increments every time a new comparison result is produced (as opposed to the same result
+    /// being re-filtered), so the grid knows when its measured/user-resized column widths are stale.
+    /// </summary>
+    public int ComparisonVersion { get; private set; }
+
     public ObservableCollection<PivotedColumnViewModel> PivotedColumns { get; } = [];
 
     public ObservableCollection<SearchColumnFilterViewModel> SearchColumnFilters { get; } = [];
@@ -646,6 +652,7 @@ public partial class MainWindowViewModel : ViewModelBase
         StatusText = "Comparing data...";
         _diffResult = await _diffEngine.CompareAsync(_leftDataSet, _rightDataSet, BuildRules(), cancellationToken);
         _diffRowOrdinalByRow = BuildRowOrdinalLookup(_diffResult);
+        ComparisonVersion++;
         ApplyVisibilityFilters();
         StatusText = $"Comparison complete. Showing {DisplayRows.Count} rows and {DisplayColumns.Count} columns.";
     }
@@ -859,18 +866,15 @@ public partial class MainWindowViewModel : ViewModelBase
                     Name = column.Name,
                     HasDifferences = column.HasDifferences,
                     IsIgnored = option?.Role == ColumnRole.Ignored,
-                    IsKey = option?.Role == ColumnRole.Key,
-                    Width = ComputeColumnWidth(column.Ordinal, column.Name)
+                    IsKey = option?.Role == ColumnRole.Key
                 };
             })
             .OrderBy(x => x.Ordinal)
             .ToArray();
 
-        var visibleOrdinals = filteredColumns.Select(x => x.Ordinal).ToArray();
-
         var filteredRows = _diffResult.Rows
             .Where(IsRowVisible)
-            .Select(row => new DiffGridRowViewModel(row, visibleOrdinals))
+            .Select(row => new DiffGridRowViewModel(row))
             .ToArray();
 
         DisplayColumns.ReplaceAll(filteredColumns);
@@ -879,40 +883,6 @@ public partial class MainWindowViewModel : ViewModelBase
         // NormalizeSelectedVisibleColumnIndex(); // disabled along with the main-screen "Column Options" editor
         OnPropertyChanged(nameof(LeftGridSummary));
         OnPropertyChanged(nameof(RightGridSummary));
-    }
-
-    private double ComputeColumnWidth(int ordinal, string headerName)
-    {
-        const double charWidth = 7.5;
-        const double padding = 16;
-        const double minWidth = 60;
-        const double maxWidth = 400;
-
-        var maxLength = headerName.Length;
-
-        if (_diffResult is not null)
-        {
-            foreach (var row in _diffResult.Rows)
-            {
-                if (ordinal < 0 || ordinal >= row.Cells.Count)
-                {
-                    continue;
-                }
-
-                var cell = row.Cells[ordinal];
-                if (cell.LeftValue is { Length: > 0 } left && left.Length > maxLength)
-                {
-                    maxLength = left.Length;
-                }
-
-                if (cell.RightValue is { Length: > 0 } right && right.Length > maxLength)
-                {
-                    maxLength = right.Length;
-                }
-            }
-        }
-
-        return Math.Clamp(maxLength * charWidth + padding, minWidth, maxWidth);
     }
 
     private bool IsRowVisible(DiffRow row)
@@ -1199,7 +1169,7 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private void SetPivotedRow(DiffRow row)
     {
-        _pivotedSourceRow = new DiffGridRowViewModel(row, []);
+        _pivotedSourceRow = new DiffGridRowViewModel(row);
         OnPropertyChanged(nameof(PivotSubtitle));
         RebuildPivotedColumns();
         NotifyPivotNavigationCanExecuteChanged();

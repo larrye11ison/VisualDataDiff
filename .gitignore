@@ -16,3 +16,8 @@
 # OS
 .DS_Store
 Thumbs.db
+
+# Rust prototype build output and generated benchmark data
+prototype-rust/target/
+samples/large*/
+!prototype-rust/src/bin/

@@ -11,6 +11,4 @@ public sealed class DisplayColumnViewModel
 	public required bool IsIgnored { get; init; }
 
 	public required bool HasDifferences { get; init; }
-
-	public required double Width { get; init; }
 }
